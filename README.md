@@ -330,6 +330,7 @@ NPU_MONITOR_TARGETS = [
 | `scrape_errors.csv` | endpoint 超时、连接失败等采集错误 |
 | `monitor_report.html` | 无外部依赖的性能分析仪表盘，联查 phase、P/D、DP、队列、KV、Batch 和 NPU 指标 |
 | `performance_analysis.json` | 从上述 CSV 解析出的结构化统计、分位数、热点和观察结果，便于二次分析 |
+| `aisbench_integrated_reports.json` | 每个 AISBench phase 对应的原生 Plotly 集成报告路径 |
 
 `phase` 会区分 `normal_round_1`、`normal_round_2`、`prefix_warmup`、`prefix_full` 等测试阶段。
 
@@ -342,6 +343,14 @@ NPU_MONITOR_TARGETS = [
 - NPU Exporter 指标选择器、任意 Prometheus 指标探索器；
 - 自动读取附近的 `aisbench_result.csv` 并在同一页面展示压测结果。
 
+同时，脚本会定位 AISBench 本轮输出目录中的 `*_plot.html`，保留 AISBench 原有的“请求时间线 + 客户端并发”Plotly 图，在同一页面下方追加服务端采集视图，并生成：
+
+```text
+<dataset>_plot_monitor.html
+```
+
+追加部分使用与 AISBench 原报告一致的 Plotly 缩放、平移、悬停和图片下载交互。工具会读取 AISBench `*_details.jsonl` 的首请求单调时钟，与监控 phase 的单调时钟边界自动对齐；请求图与调度队列、KV Cache、Batch、Step wait、NPU 图因此使用同一相对时间轴。缩放一个图时会同步其他图，便于定位“某批请求变慢时服务端发生了什么”。旧数据缺少时间锚点时，报告会明确标记为从 phase 启动时刻计时。每轮 AISBench 与集成报告的对应关系记录在监控目录的 `aisbench_integrated_reports.json`。
+
 已有采集目录也可以离线重新解析，不需要重新压测：
 
 ```bash
@@ -353,6 +362,17 @@ python3 monitor_report.py monitor_outputs/monitor_20260829_120000_000000 \
 ```
 
 安装 wheel 后等价命令为 `aisbench-performance-report <monitor目录>`。
+
+也可以手工把已有监控目录嵌入 AISBench 原生报告：
+
+```bash
+aisbench-integrate-report \
+  --plot outputs/default/<timestamp>/performances/<model>/<dataset>_plot.html \
+  --monitor-dir monitor_outputs/monitor_<timestamp> \
+  --phase normal_round_1
+```
+
+该命令不会覆盖 AISBench 原始 HTML，而是生成同目录的 `*_plot_monitor.html`。
 
 默认只保存调度队列、KV Cache、Prefix Cache、请求时延、KV connector 和常用 NPU 指标。采集指定指标：
 
@@ -380,7 +400,7 @@ pip3 install -e /path/to/aisbench_auto_tools_monitor
 也可以只复制构建好的 wheel 到服务容器：
 
 ```bash
-pip3 install aisbench_auto_tools_monitor-0.2.0-py3-none-any.whl
+pip3 install aisbench_auto_tools_monitor-0.3.0-py3-none-any.whl
 ```
 
 启动服务前配置：

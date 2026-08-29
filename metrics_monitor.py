@@ -350,11 +350,14 @@ class MetricsMonitor:
         if self._thread is not None:
             raise RuntimeError("metrics monitor is already running")
         self._phase = phase
-        self._phase_started_monotonic = time.monotonic()
+        phase_started_monotonic_ns = time.monotonic_ns()
+        self._phase_started_monotonic = phase_started_monotonic_ns / 1_000_000_000
         self._active_phase_boundary = {
             "phase": phase,
             "start_time_ns": time.time_ns(),
+            "start_monotonic_ns": phase_started_monotonic_ns,
             "end_time_ns": None,
+            "end_monotonic_ns": None,
         }
         self._stop_event.clear()
         # Establish a synchronous start boundary before load generation begins.
@@ -372,6 +375,7 @@ class MetricsMonitor:
             return
         if self._active_phase_boundary is not None:
             self._active_phase_boundary["end_time_ns"] = time.time_ns()
+            self._active_phase_boundary["end_monotonic_ns"] = time.monotonic_ns()
             self._phase_boundaries.append(self._active_phase_boundary)
             self._active_phase_boundary = None
         self._stop_event.set()

@@ -99,6 +99,8 @@ class MetricsMonitorTest(unittest.TestCase):
             self.assertEqual(len(metadata["phase_boundaries"]), 1)
             self.assertEqual(metadata["phase_boundaries"][0]["phase"], "normal_round_1")
             self.assertIsNotNone(metadata["phase_boundaries"][0]["end_time_ns"])
+            self.assertIsNotNone(metadata["phase_boundaries"][0]["start_monotonic_ns"])
+            self.assertIsNotNone(metadata["phase_boundaries"][0]["end_monotonic_ns"])
             self.assertTrue(os.path.exists(os.path.join(output_dir, "monitor_report.html")))
             self.assertTrue(os.path.exists(os.path.join(output_dir, "performance_analysis.json")))
 

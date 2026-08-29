@@ -11,6 +11,7 @@ from config import *
 from generate_dataset import *
 from save_file import get_data, save_csv, save_log
 from cal_prefix_hit_rate import *
+from aisbench_html_report import latest_exp_folder, write_integration_manifest
 from batch_trace_report import build_report as build_batch_trace_report
 from metrics_monitor import MetricsMonitor, parse_target_spec, targets_from_config
 logging.getLogger().setLevel(logging.INFO)
@@ -167,7 +168,8 @@ def create_metrics_monitor(args):
     return monitor
 
 
-def run_aisbench_command(command, phase, monitor):
+def run_aisbench_command(command, phase, monitor, aisbench_runs=None):
+    log_start = os.path.getsize("aisbench.log") if os.path.exists("aisbench.log") else 0
     if monitor is not None:
         monitor.start(phase)
     try:
@@ -175,6 +177,10 @@ def run_aisbench_command(command, phase, monitor):
     finally:
         if monitor is not None:
             monitor.stop()
+    if aisbench_runs is not None:
+        exp_dir = latest_exp_folder(start_offset=log_start)
+        if exp_dir:
+            aisbench_runs.append({"phase": phase, "exp_dir": exp_dir})
 
 def modify_aisbench_api(concurrency, output_len, request_rate_param=None):
     if request_rate_param is None:
@@ -480,6 +486,7 @@ if __name__ == '__main__':
     ais_bench_cmd = generate_aisbench_command(DEFAULT_PERFORMANCE_TEST)
     logging.info(f"test start, use command: {ais_bench_cmd}")
     metrics_monitor = create_metrics_monitor(args)
+    aisbench_runs = []
     if metrics_monitor is not None:
         atexit.register(metrics_monitor.close)
     
@@ -501,7 +508,7 @@ if __name__ == '__main__':
             # 命中率计算
             query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
 
-            run_aisbench_command(ais_bench_cmd, "prefix_warmup", metrics_monitor)
+            run_aisbench_command(ais_bench_cmd, "prefix_warmup", metrics_monitor, aisbench_runs)
             logging.info(f"[完成] 前缀数据集测试完成，结果保存在aisbench_result.csv")
 
             query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
@@ -517,7 +524,7 @@ if __name__ == '__main__':
             modify_aisbench_api(concurrency,str(output_len))
             dst_file = generate_test_dataset(src_file_data, dst_dir)
             # 执行测试命令
-            run_aisbench_command(ais_bench_cmd, "prefix_full", metrics_monitor)
+            run_aisbench_command(ais_bench_cmd, "prefix_full", metrics_monitor, aisbench_runs)
             logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
             
             query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
@@ -528,7 +535,7 @@ if __name__ == '__main__':
             logging.info(f"[开始] 全量数据集测试")
             modify_aisbench_api(concurrency,str(output_len))
             dst_file = generate_test_dataset(src_file_data, dst_dir)
-            run_aisbench_command(ais_bench_cmd, "prefix_full", metrics_monitor)
+            run_aisbench_command(ais_bench_cmd, "prefix_full", metrics_monitor, aisbench_runs)
             logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
 
     else:
@@ -538,9 +545,9 @@ if __name__ == '__main__':
         if test_times > 1:
             for test_time in range(test_times):
                 logging.info(f"Execution rounds: {test_time + 1}")
-                run_aisbench_command(ais_bench_cmd, f"normal_round_{test_time + 1}", metrics_monitor)
+                run_aisbench_command(ais_bench_cmd, f"normal_round_{test_time + 1}", metrics_monitor, aisbench_runs)
         else:
-            run_aisbench_command(ais_bench_cmd, "normal_round_1", metrics_monitor)
+            run_aisbench_command(ais_bench_cmd, "normal_round_1", metrics_monitor, aisbench_runs)
         logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
 
     
@@ -554,3 +561,9 @@ if __name__ == '__main__':
                 args.batch_trace,
                 metrics_monitor.output_dir,
             )
+        try:
+            reports = write_integration_manifest(metrics_monitor.output_dir, aisbench_runs)
+            for report in reports:
+                logging.info("AISBench integrated performance report: %s", report["report"])
+        except Exception as error:
+            logging.warning("failed to integrate monitor data into AISBench HTML: %s", error)

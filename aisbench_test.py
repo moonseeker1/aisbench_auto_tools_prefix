@@ -1,3 +1,4 @@
+import atexit
 import os, errno
 import sys
 import argparse
@@ -10,6 +11,8 @@ from config import *
 from generate_dataset import *
 from save_file import get_data, save_csv, save_log
 from cal_prefix_hit_rate import *
+from batch_trace_report import build_report as build_batch_trace_report
+from metrics_monitor import MetricsMonitor, parse_target_spec, targets_from_config
 logging.getLogger().setLevel(logging.INFO)
 
 
@@ -36,6 +39,24 @@ def parse_arguments():
     parser.add_argument("--length_std", type=float, default=None, help="gaussian std for variable length")
     parser.add_argument("--length_min", type=int, default=None, help="min length for uniform range or gaussian clip")
     parser.add_argument("--length_max", type=int, default=None, help="max length for uniform range or gaussian clip")
+    parser.add_argument("--monitor", action='store_true', default=False,
+                        help="collect vLLM/NPU Prometheus metrics while AISBench is running")
+    parser.add_argument("--monitor-target", action='append', default=[], metavar="ROLE/NAME=URL",
+                        help="vLLM metrics target; repeat for multiple P/D or DP endpoints")
+    parser.add_argument("--npu-monitor-target", action='append', default=[], metavar="NAME=URL",
+                        help="Ascend NPU Exporter target; repeat for multiple nodes")
+    parser.add_argument("--monitor-interval", type=float, default=None,
+                        help="metrics sampling interval in seconds")
+    parser.add_argument("--monitor-timeout", type=float, default=None,
+                        help="HTTP timeout for each metrics endpoint in seconds")
+    parser.add_argument("--monitor-output", type=str, default=None,
+                        help="directory used for monitoring CSV and metadata")
+    parser.add_argument("--monitor-metric", action='append', default=[], metavar="PATTERN",
+                        help="metric name or glob pattern to collect; repeat as needed")
+    parser.add_argument("--monitor-all-metrics", action='store_true', default=False,
+                        help="collect every metric exposed by configured endpoints")
+    parser.add_argument("--batch-trace", action='append', default=[], metavar="ROLE/NAME=GLOB",
+                        help="local/shared vLLM batch traces to align after AISBench; repeat as needed")
     return parser.parse_args()
 
 def symlink_force(target, link_name):
@@ -108,6 +129,52 @@ def save_result(request_rate, npu_num):
     ans, log_dir=get_data(aisbench_log_dir,request_rate,npu_num)
     save_log(aisbench_log_dir, log_dir)
     save_csv(ans, filename)
+
+
+def create_metrics_monitor(args):
+    if args.batch_trace and not args.monitor:
+        raise ValueError("--batch-trace requires --monitor to record AISBench phase boundaries")
+    if not args.monitor:
+        return None
+
+    if args.monitor_target:
+        targets = [parse_target_spec(spec, kind="vllm") for spec in args.monitor_target]
+    elif MONITOR_TARGETS:
+        targets = targets_from_config(MONITOR_TARGETS, kind="vllm")
+    elif POD_INFO:
+        targets = targets_from_config(POD_INFO, kind="vllm")
+    else:
+        targets = targets_from_config([f"{HOST_IP}:{HOST_PORT}"], kind="vllm")
+
+    if args.npu_monitor_target:
+        targets.extend(parse_target_spec(spec, kind="npu") for spec in args.npu_monitor_target)
+    elif NPU_MONITOR_TARGETS:
+        targets.extend(targets_from_config(NPU_MONITOR_TARGETS, kind="npu"))
+
+    interval = args.monitor_interval if args.monitor_interval is not None else MONITOR_INTERVAL_SECONDS
+    timeout = args.monitor_timeout if args.monitor_timeout is not None else MONITOR_TIMEOUT_SECONDS
+    output_root = args.monitor_output or MONITOR_OUTPUT_DIR
+    patterns = args.monitor_metric or MONITOR_METRICS
+    monitor = MetricsMonitor(
+        targets=targets,
+        output_root=output_root,
+        interval_seconds=interval,
+        timeout_seconds=timeout,
+        metric_patterns=patterns,
+        collect_all=args.monitor_all_metrics,
+    )
+    logging.info("monitor targets: %s", [f"{target.role}/{target.name}={target.url}" for target in targets])
+    return monitor
+
+
+def run_aisbench_command(command, phase, monitor):
+    if monitor is not None:
+        monitor.start(phase)
+    try:
+        subprocess.run(command, shell=True, check=True)
+    finally:
+        if monitor is not None:
+            monitor.stop()
 
 def modify_aisbench_api(concurrency, output_len, request_rate_param=None):
     if request_rate_param is None:
@@ -412,6 +479,9 @@ if __name__ == '__main__':
     # 生成 aisbench 命令
     ais_bench_cmd = generate_aisbench_command(DEFAULT_PERFORMANCE_TEST)
     logging.info(f"test start, use command: {ais_bench_cmd}")
+    metrics_monitor = create_metrics_monitor(args)
+    if metrics_monitor is not None:
+        atexit.register(metrics_monitor.close)
     
     # 执行命令    
     if dataset_type == "prefix_cache":
@@ -431,7 +501,7 @@ if __name__ == '__main__':
             # 命中率计算
             query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
 
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            run_aisbench_command(ais_bench_cmd, "prefix_warmup", metrics_monitor)
             logging.info(f"[完成] 前缀数据集测试完成，结果保存在aisbench_result.csv")
 
             query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
@@ -447,7 +517,7 @@ if __name__ == '__main__':
             modify_aisbench_api(concurrency,str(output_len))
             dst_file = generate_test_dataset(src_file_data, dst_dir)
             # 执行测试命令
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            run_aisbench_command(ais_bench_cmd, "prefix_full", metrics_monitor)
             logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
             
             query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
@@ -458,7 +528,7 @@ if __name__ == '__main__':
             logging.info(f"[开始] 全量数据集测试")
             modify_aisbench_api(concurrency,str(output_len))
             dst_file = generate_test_dataset(src_file_data, dst_dir)
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            run_aisbench_command(ais_bench_cmd, "prefix_full", metrics_monitor)
             logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
 
     else:
@@ -468,11 +538,19 @@ if __name__ == '__main__':
         if test_times > 1:
             for test_time in range(test_times):
                 logging.info(f"Execution rounds: {test_time + 1}")
-                subprocess.run(ais_bench_cmd, shell=True, check=True)
+                run_aisbench_command(ais_bench_cmd, f"normal_round_{test_time + 1}", metrics_monitor)
         else:
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            run_aisbench_command(ais_bench_cmd, "normal_round_1", metrics_monitor)
         logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
 
     
     # 保存结果
     save_result(request_rate, npu_num)
+    if metrics_monitor is not None:
+        metrics_monitor.close()
+        if args.batch_trace:
+            build_batch_trace_report(
+                os.path.join(metrics_monitor.output_dir, "metadata.json"),
+                args.batch_trace,
+                metrics_monitor.output_dir,
+            )

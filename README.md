@@ -244,3 +244,207 @@ b. 发送curl命令
 curl -s http://{ip_address}:{port}/metrics | grep prefix
 ```
 正常情况返回vllm:prefix_cache_queries和vllm:prefix_cache_hits信息
+
+# 五、压测期间持续监控（监控增强版）
+
+本版本可以在每一轮 AISBench 执行前、执行中和执行后采集 Prometheus 指标。多个 endpoint 并发抓取，单个 endpoint 每个采样周期只请求一次 `/metrics`。
+
+## 1、安装依赖
+
+```bash
+pip3 install -r requirements.txt
+```
+
+## 2、最小试跑
+
+不指定 `--monitor-target` 时，优先使用 `config.py` 的 `MONITOR_TARGETS`，其次复用 `POD_INFO`，最后使用 `HOST_IP:HOST_PORT`。
+
+先不运行 AISBench，仅采集 30 秒查看 HTML 监控效果：
+
+```bash
+python3 monitor_only.py \
+  --target 'prefill/p0-dp0=http://10.0.0.11:8000/metrics' \
+  --target 'decode/d0-dp0=http://10.0.0.21:8000/metrics' \
+  --duration 30 \
+  --interval 1
+```
+
+结束后打开命令输出目录中的 `monitor_report.html`。
+
+确认采集正常后，在 AISBench 命令上增加 `--monitor`：
+
+```bash
+python3 aisbench_test.py \
+  --input_len 1024 \
+  --output_len 128 \
+  --data_num 32 \
+  --concurrency 8 \
+  --monitor \
+  --monitor-interval 1
+```
+
+## 3、PD 分离、多 DP 和 NPU Exporter
+
+目标格式是 `ROLE/NAME=URL`。请配置每个 P/D 服务进程实际暴露 `/metrics` 的地址，不要只配置负载均衡器 VIP。
+
+```bash
+python3 aisbench_test.py \
+  --input_len 4096 \
+  --output_len 512 \
+  --data_num 256 \
+  --concurrency 64 \
+  --monitor \
+  --monitor-interval 1 \
+  --monitor-target 'prefill/p0-dp0=http://10.0.0.11:8000/metrics' \
+  --monitor-target 'prefill/p0-dp1=http://10.0.0.11:8001/metrics' \
+  --monitor-target 'decode/d0-dp0=http://10.0.0.21:8000/metrics' \
+  --monitor-target 'decode/d0-dp1=http://10.0.0.21:8001/metrics' \
+  --npu-monitor-target 'node-p0=http://10.0.0.11:8082/metrics' \
+  --npu-monitor-target 'node-d0=http://10.0.0.21:8082/metrics'
+```
+
+也可以在 `config.py` 中持久配置：
+
+```python
+MONITOR_TARGETS = [
+    {"name": "p0-dp0", "role": "prefill", "url": "http://10.0.0.11:8000/metrics"},
+    {"name": "d0-dp0", "role": "decode", "url": "http://10.0.0.21:8000/metrics"},
+]
+
+NPU_MONITOR_TARGETS = [
+    {"name": "node-p0", "role": "device", "url": "http://10.0.0.11:8082/metrics"},
+    {"name": "node-d0", "role": "device", "url": "http://10.0.0.21:8082/metrics"},
+]
+```
+
+## 4、输出文件
+
+每次执行会生成独立目录：`monitor_outputs/monitor_YYYYMMDD_HHMMSS_microseconds/`。
+
+| 文件 | 内容 |
+| --- | --- |
+| `metrics.csv` | 完整时间序列，包含 phase、target、role、engine 等标签 |
+| `summary.csv` | 每个阶段/目标/指标的 first、last、delta、min、max、reset 次数 |
+| `prefix_cache_hit_rate.csv` | 各阶段、P/D、DP engine 的本地/外部 Prefix Cache 命中率 |
+| `metadata.json` | 采样配置、目标列表、采样周期数和失败次数 |
+| `scrape_errors.csv` | endpoint 超时、连接失败等采集错误 |
+| `monitor_report.html` | 无外部依赖的交互式趋势图，可选择 phase 和 metric |
+
+`phase` 会区分 `normal_round_1`、`normal_round_2`、`prefix_warmup`、`prefix_full` 等测试阶段。
+
+默认只保存调度队列、KV Cache、Prefix Cache、请求时延、KV connector 和常用 NPU 指标。采集指定指标：
+
+```bash
+python3 aisbench_test.py ... --monitor \
+  --monitor-metric 'vllm:num_requests_*' \
+  --monitor-metric 'vllm:kv_cache_usage_perc' \
+  --monitor-metric 'npu_chip_info_*'
+```
+
+调试时可使用 `--monitor-all-metrics` 保存 endpoint 暴露的全部指标；生产压测不建议长期使用，以免输出文件过大。
+
+# 六、查看每个 engine step 中的具体请求
+
+这一能力通过独立的 vLLM `general_plugins` 插件实现，不修改 vLLM 或 vLLM-Ascend 核心源码。插件默认不工作，只有设置 `AISBENCH_BATCH_TRACE_DIR` 后才开始记录。
+
+## 1、在每个 vLLM/vLLM-Ascend 服务容器安装插件
+
+将本目录放入服务容器，然后执行：
+
+```bash
+pip3 install -e /path/to/aisbench_auto_tools_monitor
+```
+
+也可以只复制构建好的 wheel 到服务容器：
+
+```bash
+pip3 install aisbench_auto_tools_monitor-0.1.0-py3-none-any.whl
+```
+
+启动服务前配置：
+
+```bash
+export AISBENCH_BATCH_TRACE_DIR=/var/log/vllm-batch-trace
+export AISBENCH_BATCH_TRACE_REQUEST_ID_MODE=hash
+
+vllm serve ...
+```
+
+如果已经显式设置 `VLLM_PLUGINS`，需要把 `aisbench_batch_trace` 追加到原有逗号分隔列表中；没有设置时不需要配置。
+
+```bash
+export VLLM_PLUGINS="${VLLM_PLUGINS:+${VLLM_PLUGINS},}aisbench_batch_trace"
+```
+
+每个 EngineCore 进程生成独立文件：
+
+```text
+/var/log/vllm-batch-trace/batch_trace_<hostname>_<pid>.jsonl
+```
+
+每个 step 包含：
+
+- DP rank、step index、模型等待时间
+- context/prefill 请求数与 token 数
+- generation/decode 请求数与 token 数
+- running/waiting/skipped-waiting 队列大小
+- 每个请求的 ID、阶段、本 step 调度 token 数、speculative token 数
+- DP dummy iteration
+
+request ID 默认保存 16 位 SHA-256 摘要。调试环境需要原始 ID 时可配置：
+
+```bash
+export AISBENCH_BATCH_TRACE_REQUEST_ID_MODE=raw
+```
+
+`raw` 可能包含业务请求标识，不建议在共享或生产环境使用。也可以设置为 `omit` 完全不保存 ID。
+
+## 2、和 AISBench 测试阶段对齐
+
+监控版会在 `metadata.json` 保存每轮 AISBench 的纳秒级开始/结束时间。压测完成后，将各服务节点 JSONL 拷到分析机：
+
+```bash
+python3 batch_trace_report.py \
+  --metadata monitor_outputs/monitor_20260829_120000_000000/metadata.json \
+  --trace 'prefill/p0-dp0=/data/traces/p0-dp0/*.jsonl' \
+  --trace 'decode/d0-dp0=/data/traces/d0-dp0/*.jsonl'
+```
+
+如果 trace 目录通过共享存储挂载到 AISBench 节点，也可以在压测命令中直接配置，测试结束后会自动生成 batch 报告：
+
+```bash
+python3 aisbench_test.py ... \
+  --monitor \
+  --monitor-target 'prefill/p0-dp0=http://10.0.0.11:8000/metrics' \
+  --batch-trace 'prefill/p0-dp0=/shared/traces/p0-dp0/*.jsonl' \
+  --batch-trace 'decode/d0-dp0=/shared/traces/d0-dp0/*.jsonl'
+```
+
+确保 AISBench 节点与服务节点通过 NTP/chrony 同步时钟，否则跨机器时间窗口可能错位。
+
+生成：
+
+| 文件 | 内容 |
+| --- | --- |
+| `batch_steps.csv` | 每个 engine step 的 batch 规模、耗时和队列状态 |
+| `batch_requests.csv` | 每个 step 内的逐请求明细 |
+| `batch_metrics.csv` | 可视化使用的 batch 时间序列 |
+| `batch_report.html` | 可选择 phase 和指标的交互趋势图 |
+| `batch_trace_manifest.json` | 匹配/未匹配 step、解析错误及丢弃记录数 |
+
+## 3、控制性能开销
+
+插件不会读取设备 Tensor，不会触发 NPU→CPU 同步；JSON 序列化和文件写入在后台线程执行。Scheduler 热路径仍需构造请求明细，高并发长测时可降低采样率：
+
+```bash
+# 每 5 个 engine step 记录一次
+export AISBENCH_BATCH_TRACE_SAMPLE_EVERY_N=5
+
+# 每个 step 最多写 1024 个请求，超出部分只计入聚合值
+export AISBENCH_BATCH_TRACE_MAX_REQUESTS_PER_STEP=1024
+
+# 后台队列容量
+export AISBENCH_BATCH_TRACE_QUEUE_SIZE=8192
+```
+
+性能对比时建议先用 `SAMPLE_EVERY_N=5` 观察，再用短时间 `SAMPLE_EVERY_N=1` 捕获完整 batch。最终报告会显示后台队列是否丢弃过记录。

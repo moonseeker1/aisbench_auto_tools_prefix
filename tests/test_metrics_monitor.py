@@ -100,6 +100,7 @@ class MetricsMonitorTest(unittest.TestCase):
             self.assertEqual(metadata["phase_boundaries"][0]["phase"], "normal_round_1")
             self.assertIsNotNone(metadata["phase_boundaries"][0]["end_time_ns"])
             self.assertTrue(os.path.exists(os.path.join(output_dir, "monitor_report.html")))
+            self.assertTrue(os.path.exists(os.path.join(output_dir, "performance_analysis.json")))
 
 
 if __name__ == "__main__":

@@ -328,9 +328,31 @@ NPU_MONITOR_TARGETS = [
 | `prefix_cache_hit_rate.csv` | 各阶段、P/D、DP engine 的本地/外部 Prefix Cache 命中率 |
 | `metadata.json` | 采样配置、目标列表、采样周期数和失败次数 |
 | `scrape_errors.csv` | endpoint 超时、连接失败等采集错误 |
-| `monitor_report.html` | 无外部依赖的交互式趋势图，可选择 phase 和 metric |
+| `monitor_report.html` | 无外部依赖的性能分析仪表盘，联查 phase、P/D、DP、队列、KV、Batch 和 NPU 指标 |
+| `performance_analysis.json` | 从上述 CSV 解析出的结构化统计、分位数、热点和观察结果，便于二次分析 |
 
 `phase` 会区分 `normal_round_1`、`normal_round_2`、`prefix_warmup`、`prefix_full` 等测试阶段。
+
+报告会在监控结束时自动生成。页面提供：
+
+- phase、P/D 角色和单个 DP 实例三级筛选；
+- running / waiting / deferred、KV Cache、Batch 构成、Step token 与等待时间的联动趋势；
+- Batch size、调度 token 和 model wait 的 P50/P90/P99 分布；
+- 多 DP 对比表、Prefix Cache 命中率、采集错误和阻塞热点；
+- NPU Exporter 指标选择器、任意 Prometheus 指标探索器；
+- 自动读取附近的 `aisbench_result.csv` 并在同一页面展示压测结果。
+
+已有采集目录也可以离线重新解析，不需要重新压测：
+
+```bash
+python3 monitor_report.py monitor_outputs/monitor_20260829_120000_000000
+
+# aisbench_result.csv 不在监控目录附近时显式指定
+python3 monitor_report.py monitor_outputs/monitor_20260829_120000_000000 \
+  --aisbench-result /data/results/aisbench_result.csv
+```
+
+安装 wheel 后等价命令为 `aisbench-performance-report <monitor目录>`。
 
 默认只保存调度队列、KV Cache、Prefix Cache、请求时延、KV connector 和常用 NPU 指标。采集指定指标：
 
@@ -358,7 +380,7 @@ pip3 install -e /path/to/aisbench_auto_tools_monitor
 也可以只复制构建好的 wheel 到服务容器：
 
 ```bash
-pip3 install aisbench_auto_tools_monitor-0.1.0-py3-none-any.whl
+pip3 install aisbench_auto_tools_monitor-0.2.0-py3-none-any.whl
 ```
 
 启动服务前配置：
@@ -429,7 +451,7 @@ python3 aisbench_test.py ... \
 | `batch_steps.csv` | 每个 engine step 的 batch 规模、耗时和队列状态 |
 | `batch_requests.csv` | 每个 step 内的逐请求明细 |
 | `batch_metrics.csv` | 可视化使用的 batch 时间序列 |
-| `batch_report.html` | 可选择 phase 和指标的交互趋势图 |
+| `batch_report.html` | Batch 专项性能仪表盘；同时会刷新主 `monitor_report.html`，加入 step 级分析 |
 | `batch_trace_manifest.json` | 匹配/未匹配 step、解析错误及丢弃记录数 |
 
 ## 3、控制性能开销

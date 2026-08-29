@@ -209,6 +209,8 @@ def build_report(metadata_path: str, trace_specs, output_dir: str | None = None)
 
     report_path = destination / "batch_report.html"
     generate_html_report(str(metrics_path), str(report_path))
+    # Refresh the primary dashboard now that step-level data is available.
+    generate_html_report(str(destination), str(destination / "monitor_report.html"))
     manifest = {
         "metadata": os.path.abspath(metadata_path),
         "trace_sources": [

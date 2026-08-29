@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aisbench-auto-tools-monitor"
-version = "0.1.0"
+version = "0.2.0"
 description = "AISBench monitoring helpers and optional vLLM batch trace plugin"
 requires-python = ">=3.10"
 dependencies = ["requests>=2.31.0,<3"]
@@ -15,9 +15,10 @@ aisbench_batch_trace = "aisbench_vllm_batch_trace:register"
 [project.scripts]
 aisbench-monitor-only = "monitor_only:main"
 aisbench-batch-trace-report = "batch_trace_report:main"
+aisbench-performance-report = "monitor_report:main"
 
 [tool.setuptools]
-py-modules = ["batch_trace_report", "metrics_monitor", "monitor_only", "monitor_report"]
+py-modules = ["batch_trace_report", "dashboard_template", "metrics_monitor", "monitor_only", "monitor_report"]
 
 [tool.setuptools.packages.find]
 include = ["aisbench_vllm_batch_trace*"]
